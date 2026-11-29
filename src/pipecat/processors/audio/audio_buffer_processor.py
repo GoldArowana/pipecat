@@ -145,8 +145,6 @@ class AudioBufferProcessor(FrameProcessor):
 
         self._recording = False
 
-        self._input_resampler = create_stream_resampler()
-        self._output_resampler = create_stream_resampler()
         self._last_user_buffer_update_time: float | None = None
         self._last_bot_buffer_update_time: float | None = None
 
@@ -240,10 +238,12 @@ class AudioBufferProcessor(FrameProcessor):
         """
         if self._recording:
             return
+        # Stream resamplers bind to the first rate pair they receive. A new
+        # recording may receive different rates on either track.
+        self._input_resampler = create_stream_resampler()
+        self._output_resampler = create_stream_resampler()
         self._recording = True
         self._reset_recording()
-        await self._input_resampler.reset()
-        await self._output_resampler.reset()
         await self._call_event_handler("on_recording_started")
 
     async def stop_recording(self):

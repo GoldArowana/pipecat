@@ -11,7 +11,6 @@ import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from pipecat.audio.utils import create_stream_resampler
 from pipecat.clocks.system_clock import SystemClock
 from pipecat.frames.frames import (
     AudioBufferStartRecordingFrame,
@@ -34,16 +33,6 @@ from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.utils.asyncio.task_manager import TaskManager
 
 
-class _PassthroughResampler:
-    async def resample(
-        self, audio: bytes, in_rate: int, out_rate: int
-    ) -> bytes:  # pragma: no cover - trivial
-        return audio
-
-    async def reset(self):  # pragma: no cover - trivial
-        pass
-
-
 async def _make_processor(
     *, buffer_size: int = 0, start: bool = True, auto_start: bool = False
 ) -> AudioBufferProcessor:
@@ -62,8 +51,6 @@ async def _make_processor(
         buffer_size=buffer_size,
         auto_start_recording=auto_start,
     )
-    processor._input_resampler = _PassthroughResampler()
-    processor._output_resampler = _PassthroughResampler()
 
     task_manager = TaskManager()
     await processor.setup(
@@ -802,8 +789,6 @@ class TestResamplingAcrossPauses(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.processor = await _make_processor()
-        self.processor._input_resampler = create_stream_resampler()
-        self.processor._output_resampler = create_stream_resampler()
 
     async def asyncTearDown(self):
         await self.processor.cleanup()
@@ -910,6 +895,45 @@ class TestRecordingControlFrames(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p._recording)
         self.assertFalse(p.has_audio())
         await p.cleanup()
+
+    async def test_restarted_recording_accepts_new_input_and_output_rates(self):
+        """Each track in a new recording matches a recorder with no prior session."""
+
+        async def send_audio(
+            processor: AudioBufferProcessor, rates: tuple[int, int], marker: int
+        ) -> None:
+            for frame_type, rate, sample in (
+                (InputAudioRawFrame, rates[0], marker),
+                (OutputAudioRawFrame, rates[1], -marker),
+            ):
+                frame = frame_type(
+                    audio=struct.pack("<h", sample) * (rate // 50),
+                    sample_rate=rate,
+                    num_channels=1,
+                )
+                await processor.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+        for rates in ((32000, 48000), (24000, 32000), (32000, 32000)):
+            with self.subTest(rates=rates):
+                reused = await _make_processor()
+                self.addAsyncCleanup(reused.cleanup)
+                await send_audio(reused, (24000, 48000), 1000)
+                await reused.process_frame(
+                    AudioBufferStopRecordingFrame(), FrameDirection.DOWNSTREAM
+                )
+                await reused.process_frame(
+                    AudioBufferStartRecordingFrame(), FrameDirection.DOWNSTREAM
+                )
+                await send_audio(reused, rates, 2000)
+                actual = await _capture_track_audio(reused)
+
+                fresh = await _make_processor()
+                self.addAsyncCleanup(fresh.cleanup)
+                await send_audio(fresh, rates, 2000)
+                expected = await _capture_track_audio(fresh)
+
+                self.assertTrue(all(expected))
+                self.assertEqual(actual, expected)
 
     async def test_recording_control_frames_passed_downstream(self):
         """Control frames are re-pushed so other processors also react."""
