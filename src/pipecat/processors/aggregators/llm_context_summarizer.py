@@ -39,6 +39,9 @@ if TYPE_CHECKING:
     from pipecat.services.llm_service import LLMService
 
 
+_DEDICATED_SUMMARY_CANCEL_GRACE_SECS = 1.0
+
+
 @dataclass
 class SummaryAppliedEvent:
     """Event data emitted when context summarization completes successfully.
@@ -128,6 +131,7 @@ class LLMContextSummarizer(BaseObject):
 
         self._summarization_in_progress = False
         self._pending_summary_request_id: str | None = None
+        self._dedicated_summary_tasks: set[asyncio.Task] = set()
 
         # The summary message injected by the last applied summary, tracked by
         # identity so the message-count trigger can exclude it only while it is
@@ -192,8 +196,20 @@ class LLMContextSummarizer(BaseObject):
 
     async def cleanup(self):
         """Cleanup the summarizer."""
+        self._clear_summarization_state()
+        current = asyncio.current_task()
+        tasks = {
+            task
+            for task in self._dedicated_summary_tasks
+            if task is not current and not task.cancelling()
+        }
+        if tasks:
+            for task in tasks:
+                task.cancel()
+            # A provider can delay cancellation while closing its connection.
+            # Wait without re-cancelling the inference at the grace deadline.
+            await asyncio.wait(tasks, timeout=_DEDICATED_SUMMARY_CANCEL_GRACE_SECS)
         await super().cleanup()
-        await self._clear_summarization_state()
 
     async def process_frame(self, frame: Frame):
         """Process an incoming frame to detect when summarization is needed.
@@ -244,12 +260,10 @@ class LLMContextSummarizer(BaseObject):
         # will still be delivered.
         self._summarization_in_progress = False
 
-    async def _clear_summarization_state(self):
-        """Cancel pending summarization."""
-        if self._summarization_in_progress:
-            logger.debug(f"{self}: Clearing pending summarization")
-            self._summarization_in_progress = False
-            self._pending_summary_request_id = None
+    def _clear_summarization_state(self):
+        """Clear the pending request, including one retained across an interruption."""
+        self._summarization_in_progress = False
+        self._pending_summary_request_id = None
 
     def _should_summarize(self) -> bool:
         """Determine if context summarization should be triggered.
@@ -347,10 +361,12 @@ class LLMContextSummarizer(BaseObject):
 
         if summary_config.llm:
             # Use dedicated LLM directly — no need to involve the pipeline
-            self.task_manager.create_task(
+            task = self.create_task(
                 self._generate_summary_with_dedicated_llm(summary_config.llm, request_frame),
-                f"{self}-dedicated-llm-summary",
+                "dedicated-llm-summary",
             )
+            self._dedicated_summary_tasks.add(task)
+            task.add_done_callback(self._dedicated_summary_tasks.discard)
         else:
             # Emit event for aggregator to broadcast to the pipeline LLM
             await self._call_event_handler("on_request_summarization", request_frame)
@@ -419,7 +435,7 @@ class LLMContextSummarizer(BaseObject):
             return
 
         # Clear pending state
-        await self._clear_summarization_state()
+        self._clear_summarization_state()
 
         # Check for errors
         if frame.error:

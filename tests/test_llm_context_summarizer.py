@@ -14,16 +14,21 @@ from pipecat.frames.frames import (
     LLMFullResponseStartFrame,
     LLMSummarizeContextFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_context_summarizer import (
     LLMContextSummarizer,
     SummaryAppliedEvent,
 )
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.services.llm_service import LLMService
 from pipecat.utils.asyncio.task_manager import TaskManager
 from pipecat.utils.context.llm_context_summarization import (
     LLMAutoContextSummarizationConfig,
     LLMContextSummaryConfig,
 )
+from pipecat.workers.runner import WorkerRunner
 from tests.frame_processor_helpers import frame_processor_setup
 
 
@@ -889,6 +894,78 @@ class TestLLMContextSummarizer(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self._check_trigger(summarizer))
 
         await summarizer.cleanup()
+
+
+class _BlockingSummaryLLM(LLMService):
+    def __init__(self, *, finishes_after_cancellation: bool):
+        super().__init__()
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.release = asyncio.Event()
+        self.finishes_after_cancellation = finishes_after_cancellation
+
+    async def _generate_summary(self, frame: LLMContextSummaryRequestFrame) -> tuple[str, int]:
+        self.started.set()
+        while True:
+            try:
+                await self.release.wait()
+                return "Late summary", 2
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                if not self.finishes_after_cancellation:
+                    raise
+
+
+class TestDedicatedSummaryTeardown(unittest.IsolatedAsyncioTestCase):
+    async def _finish_with_pending_summary(self, *, interrupt_then_cancel: bool):
+        messages = [{"role": "user", "content": f"Message {i}"} for i in range(9)]
+        context = LLMContext(messages=messages.copy())
+        llm = _BlockingSummaryLLM(finishes_after_cancellation=interrupt_then_cancel)
+        pair = LLMContextAggregatorPair(context)
+        worker = PipelineWorker(Pipeline([pair.user(), pair.assistant()]), idle_timeout_secs=None)
+        worker.set_reached_downstream_filter((InterruptionFrame,))
+        interrupted = asyncio.Event()
+
+        @worker.event_handler("on_frame_reached_downstream")
+        async def on_interruption(_worker, _frame):
+            interrupted.set()
+
+        runner = WorkerRunner(handle_sigint=False)
+        await runner.add_workers(worker)
+        running = asyncio.create_task(runner.run())
+
+        try:
+            async with asyncio.timeout(5):
+                await worker.queue_frame(
+                    LLMSummarizeContextFrame(config=LLMContextSummaryConfig(llm=llm))
+                )
+                await llm.started.wait()
+                if interrupt_then_cancel:
+                    await worker.queue_frame(InterruptionFrame())
+                    await interrupted.wait()
+                    await worker.cancel()
+                else:
+                    await worker.stop_when_done()
+                await asyncio.shield(running)
+            self.assertTrue(llm.cancelled.is_set())
+        finally:
+            llm.release.set()
+            if not running.done():
+                await worker.cancel()
+                await asyncio.wait_for(running, timeout=5)
+            tasks = runner.task_manager.current_tasks()
+            if tasks:
+                await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+
+        self.assertEqual(context.messages, messages)
+
+    async def test_pipeline_end_cancels_in_flight_dedicated_summary(self):
+        """A graceful end cancels a dedicated summary whose provider accepts cancellation."""
+        await self._finish_with_pending_summary(interrupt_then_cancel=False)
+
+    async def test_late_dedicated_summary_cannot_change_context_after_pipeline_cancel(self):
+        """An interrupted request stays invalid if its provider finishes after cancellation."""
+        await self._finish_with_pending_summary(interrupt_then_cancel=True)
 
 
 if __name__ == "__main__":
