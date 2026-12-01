@@ -1,0 +1,131 @@
+name: Pipecat 6388 exact source validation
+'on':
+  push:
+    branches: [codex-ci/pipecat6388-verify]
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: ${{ matrix.label }} voice formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: base
+            source: 1e9aed1bf2bea867c41260bda059b60cccd268e1
+            tree: 475dad29da6c37df65fe8d03e513d651f99ffef4
+          - label: candidate
+            source: b49b3131c1179602ba43ed3fa7a3af70a23b1f9e
+            tree: 33a9d2824b8157d3c222136b3bb907ac0ea5f736
+    env:
+      EXPECTED_REPOSITORY: GoldArowana/pipecat
+      EXPECTED_SOURCE: ${{ matrix.source }}
+      EXPECTED_TREE: ${{ matrix.tree }}
+      TEST_LABEL: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GoldArowana/pipecat
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - name: Verify source and event identity
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPOSITORY"
+          test "$(git config --get remote.origin.url)" = "https://github.com/$EXPECTED_REPOSITORY"
+          test "$GITHUB_REF" = refs/heads/codex-ci/pipecat6388-verify
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          printf 'quality_source %s %s %s\n' "$EXPECTED_REPOSITORY" "$EXPECTED_SOURCE" "$EXPECTED_TREE"
+          printf 'workflow_event %s %s\n' "$GITHUB_EVENT_NAME" "$GITHUB_SHA"
+          git diff HEAD --exit-code
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: latest
+          enable-cache: false
+      - name: Install the standard Python and frozen project dependencies
+        run: |
+          set -euo pipefail
+          uv python install 3.12
+          uv sync --locked --group dev --python 3.12 \
+            --extra aic \
+            --extra anthropic \
+            --extra aws \
+            --extra aws-nova-sonic \
+            --extra azure \
+            --extra cli \
+            --extra cloudflare \
+            --extra daily \
+            --extra deepgram \
+            --extra google \
+            --extra langchain \
+            --extra livekit \
+            --extra mcp \
+            --extra moq \
+            --extra openai \
+            --extra pgmq \
+            --extra piper \
+            --extra redis \
+            --extra resampy \
+            --extra rime \
+            --extra runner \
+            --extra sagemaker \
+            --extra sarvam \
+            --extra sip \
+            --extra soxr \
+            --extra speechmatics \
+            --extra tracing \
+            --extra typesafe \
+            --extra websocket
+          uv run --no-sync python --version
+          uv --version
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff HEAD --exit-code
+      - name: Compare the same production entrypoint
+        run: |
+          uv run --no-sync python - <<'PY'
+          import asyncio
+          import os
+
+          from pipecat.utils.text.transforms.strip_markdown import strip_markdown
+
+          async def main():
+              label = os.environ["TEST_LABEL"]
+              result = await strip_markdown("## Title ##\n\nBody", "*")
+              expected = "Title\n\nBody"
+              print("regression actual", repr(result))
+              print("regression specified", repr(expected))
+              if label == "base":
+                  assert result == "Title ##\n\nBody"
+                  print("regression_result behavior_mismatch")
+              elif label == "candidate":
+                  assert result == expected
+                  print("regression_result passed")
+              else:
+                  raise AssertionError(label)
+              control = await strip_markdown("Read [topic #](https://example.test)", "*")
+              print("preservation_control", repr(control))
+              assert control == "Read topic #"
+
+          asyncio.run(main())
+          PY
+      - name: Run the affected package test file
+        run: uv run --no-sync pytest -n 0 tests/test_voice_formatting.py
+      - name: Check changed files and changelog
+        if: matrix.label == 'candidate'
+        run: |
+          set -euo pipefail
+          uv run --no-sync ruff format --check src/pipecat/utils/text/transforms/strip_markdown.py tests/test_voice_formatting.py
+          uv run --no-sync ruff check src/pipecat/utils/text/transforms/strip_markdown.py tests/test_voice_formatting.py
+          uv run --no-sync python scripts/check-changelog-fragments.py
+      - name: Verify tracked source after testing
+        if: always()
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff HEAD --exit-code
+          test -z "$(git status --porcelain --untracked-files=no)"
