@@ -22,9 +22,7 @@ _CODE_CLOSE = "\ue002"
 _BACKTICK_FENCE = re.compile(r"```[\s\S]*?```")
 _TILDE_FENCE = re.compile(r"~~~[\s\S]*?~~~")
 _INLINE_CODE = re.compile(r"(?<!`)(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
-_ATX_HEADING = re.compile(
-    r"^((?:>[ \t]?)*)(#{1,6}(?:[ \t]+|(?=\r?$)))([^\r\n]*)", re.MULTILINE
-)
+_ATX_HEADING = re.compile(r"^((?:>[ \t]?)*)(#{1,6}(?:[ \t]+|(?=\r?$)))([^\r\n]*)", re.MULTILINE)
 
 
 def _normalize_raw_atx_markers(text: str) -> str:
