@@ -17,8 +17,8 @@ jobs:
             source: 1e9aed1bf2bea867c41260bda059b60cccd268e1
             tree: 475dad29da6c37df65fe8d03e513d651f99ffef4
           - label: candidate
-            source: b49b3131c1179602ba43ed3fa7a3af70a23b1f9e
-            tree: 33a9d2824b8157d3c222136b3bb907ac0ea5f736
+            source: 4393eaf9b04ca5214e7544db6ecfe228eeba672c
+            tree: 993ef55fee50262491504caf665a188dec501d57
     env:
       EXPECTED_REPOSITORY: GoldArowana/pipecat
       EXPECTED_SOURCE: ${{ matrix.source }}
