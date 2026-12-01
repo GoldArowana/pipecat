@@ -84,34 +84,44 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE"
           test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
           git diff HEAD --exit-code
-      - name: Compare the same production entrypoint
+      - name: Record paired production probe and actual exit codes
         run: |
-          uv run --no-sync python - <<'PY'
+          set -euo pipefail
+          probe="$RUNNER_TEMP/pipecat6388-probe.py"
+          cat > "$probe" <<'PY'
           import asyncio
-          import os
+          import json
 
           from pipecat.utils.text.transforms.strip_markdown import strip_markdown
 
-          async def main():
-              label = os.environ["TEST_LABEL"]
-              result = await strip_markdown("## Title ##\n\nBody", "*")
-              expected = "Title\n\nBody"
-              print("regression actual", repr(result))
-              print("regression specified", repr(expected))
-              if label == "base":
-                  assert result == "Title ##\n\nBody"
-                  print("regression_result behavior_mismatch")
-              elif label == "candidate":
-                  assert result == expected
-                  print("regression_result passed")
-              else:
-                  raise AssertionError(label)
-              control = await strip_markdown("Read [topic #](https://example.test)", "*")
-              print("preservation_control", repr(control))
-              assert control == "Read topic #"
 
-          asyncio.run(main())
+          async def main():
+              actual = await strip_markdown("## Title ##\n\nBody", "*")
+              control = await strip_markdown("Read [topic #](https://example.test)", "*")
+              print("quality_observed " + json.dumps(actual))
+              print("quality_control " + json.dumps(control))
+              if control != "Read topic #":
+                  return 2
+              return 0 if actual == "Title\n\nBody" else 1
+
+
+          raise SystemExit(asyncio.run(main()))
           PY
+          printf "quality_source %s %s %s\n" "$EXPECTED_REPOSITORY" "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+          set +e
+          uv run --no-sync python "$probe" > "$RUNNER_TEMP/pipecat6388-probe.out" 2>&1
+          probe_exit=$?
+          set -e
+          cat "$RUNNER_TEMP/pipecat6388-probe.out"
+          printf "quality_exit %s\n" "$probe_exit"
+          grep -Fqx 'quality_control "Read topic #"' "$RUNNER_TEMP/pipecat6388-probe.out"
+          if [ "$TEST_LABEL" = base ]; then
+            test "$probe_exit" -eq 1
+            grep -Fqx 'quality_observed "Title ##\n\nBody"' "$RUNNER_TEMP/pipecat6388-probe.out"
+          else
+            test "$probe_exit" -eq 0
+            grep -Fqx 'quality_observed "Title\n\nBody"' "$RUNNER_TEMP/pipecat6388-probe.out"
+          fi
       - name: Run the affected package test file
         run: uv run --no-sync pytest -n 0 tests/test_voice_formatting.py
       - name: Check changed files and changelog
