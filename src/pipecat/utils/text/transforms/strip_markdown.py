@@ -13,18 +13,46 @@ from pipecat.frames.frames import TextType
 # Stands in for an asterisk that is content rather than emphasis while the
 # emphasis rules run. A private-use character, so it cannot occur in the text.
 _STAR = ""
+# Bracket the index of an inline code span held aside while the other rules
+# run, so Markdown-like text inside backticks (``__init__``) is kept verbatim.
+_CODE_OPEN = "\ue001"
+_CODE_CLOSE = "\ue002"
 
 
-def _strip_atx_closing_marker(match: re.Match[str]) -> str:
-    """Remove a closing marker while preserving the ATX opening prefix."""
-    content = match[3]
-    line_ending = "\r" if content.endswith("\r") else ""
-    body = content.removesuffix("\r")
-    trimmed = body.rstrip(" \t")
-    before_closing = trimmed.rstrip("#")
-    if before_closing != trimmed and (not before_closing or before_closing[-1] in " \t"):
-        return match[1] + match[2] + before_closing.rstrip(" \t") + line_ending
-    return match[0]
+_BACKTICK_FENCE = re.compile(r"```[\s\S]*?```")
+_TILDE_FENCE = re.compile(r"~~~[\s\S]*?~~~")
+_INLINE_CODE = re.compile(r"(?<!`)(`{1,2})(?!`)(.+?)(?<!`)\1(?!`)", re.DOTALL)
+_ATX_HEADING = re.compile(
+    r"^((?:>[ \t]?)*)(#{1,6}(?:[ \t]+|(?=\r?$)))([^\r\n]*)", re.MULTILINE
+)
+
+
+def _normalize_raw_atx_markers(text: str) -> str:
+    """Remove raw closing markers and empty heading markers without changing line breaks."""
+
+    def mask_code(match: re.Match[str]) -> str:
+        return re.sub(r"[^\r\n]", "_", match[0])
+
+    # A same-length view lets heading detection skip code, while edits keep the original bytes.
+    masked = _BACKTICK_FENCE.sub(mask_code, text)
+    masked = _TILDE_FENCE.sub(mask_code, masked)
+    masked = _INLINE_CODE.sub(mask_code, masked)
+    fragments = []
+    offset = 0
+    for heading in _ATX_HEADING.finditer(masked):
+        body = heading[3]
+        if not body:
+            cutoff = heading.end(1)
+        else:
+            trimmed = body.rstrip(" \t")
+            content = trimmed.rstrip("#")
+            if content == trimmed or (content and content[-1] not in " \t"):
+                continue
+            cutoff = heading.start(3) + len(content.rstrip(" \t"))
+        fragments.append(text[offset:cutoff])
+        offset = heading.end()
+    fragments.append(text[offset:])
+    return "".join(fragments)
 
 
 class StripMarkdown:
@@ -73,21 +101,33 @@ class StripMarkdown:
         Returns:
             Text with Markdown formatting symbols removed.
         """
-        # Recognize closing markers before removing syntax that can expose literal hashes.
-        text = re.sub(
-            r"^(#{1,6})([ \t]+|(?=\r?$))(.*)",
-            _strip_atx_closing_marker,
-            text,
-            flags=re.MULTILINE,
-        )
+        if "#" in text:
+            text = _normalize_raw_atx_markers(text)
         # Fenced code blocks (``` or ~~~)
-        text = re.sub(r"```[\s\S]*?```", "", text)
-        text = re.sub(r"~~~[\s\S]*?~~~", "", text)
-        # Images and links, keeping the alt text or label
+        text = _BACKTICK_FENCE.sub("", text)
+        text = _TILDE_FENCE.sub("", text)
+        # Inline code: hold the payload aside so later rules can't rewrite it
+        codes: list[str] = []
+
+        def _hold(m: re.Match) -> str:
+            codes.append(m.group(2))
+            return f"{_CODE_OPEN}{len(codes) - 1}{_CODE_CLOSE}"
+
+        # Match whole runs of one or two backticks, with an equally long closer.
+        # A different-length run inside the span is literal code content.
+        text = _INLINE_CODE.sub(_hold, text)
+        # Images and links, keeping the alt text or label. The label may hold one
+        # level of brackets and the URL one of parentheses (``wiki/Python_(language)``);
+        # a URL with an unbalanced parenthesis ends at the first ``)``.
         if self._strip_urls:
-            text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
-        # Inline code
-        text = re.sub(r"`([^`]+)`", r"\1", text)
+            text = re.sub(
+                r"!?\[((?:[^\[\]]|\[[^\[\]]*\])*)\](?:\((?:[^()]|\([^()]*\))*\)|\([^)]*\))",
+                r"\1",
+                text,
+            )
+        # Blockquote markers, nested ones included, before the line-start rules
+        # below so a bullet, header or rule inside a quote is still recognized
+        text = re.sub(r"^(?:>[ \t]?)+", "", text, flags=re.MULTILINE)
         # Strikethrough, with the space before it so the words around it still join
         text = re.sub(r"[ \t]?~~(?=\S).+?(?<=\S)~~", "", text)
         # Horizontal rules (---, ***, * * *), before list bullets so a spaced one
@@ -108,10 +148,9 @@ class StripMarkdown:
         text = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"\1", text)
         text = re.sub(r"\b_(.+?)_\b", r"\1", text)
         # ATX headers (# ## ### etc.)
-        text = re.sub(r"^#{1,6}(?:[ \t]+|(?=\r?$))", "", text, flags=re.MULTILINE)
-        # Blockquotes
-        text = re.sub(r"^>\s?", "", text, flags=re.MULTILINE)
-        return text.replace(_STAR, "*")
+        text = re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.MULTILINE)
+        text = text.replace(_STAR, "*")
+        return re.sub(rf"{_CODE_OPEN}(\d+){_CODE_CLOSE}", lambda m: codes[int(m.group(1))], text)
 
 
 strip_markdown = StripMarkdown()

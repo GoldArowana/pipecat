@@ -11,6 +11,7 @@ from pipecat.frames.frames import (
     EagerTranscriptionFrame,
     FunctionCallFromLLM,
     LLMContextFrame,
+    LLMContextUserTurnFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
@@ -82,6 +83,11 @@ class TestEagerUserTurnStrategies(unittest.IsolatedAsyncioTestCase):
         # The real context is untouched: the turn hasn't ended.
         assert context.messages == [{"role": "system", "content": "Be brief."}]
 
+        # The turn the inference answers goes ahead of it, as a speculation.
+        turn = next(f for f in down if isinstance(f, LLMContextUserTurnFrame))
+        assert (turn.text, turn.speculation) == ("book a flight", True)
+        assert down.index(turn) < down.index(provisional)
+
     async def test_matching_transcript_ends_the_turn_and_keeps_the_response(self):
         context = LLMContext()
 
@@ -110,6 +116,12 @@ class TestEagerUserTurnStrategies(unittest.IsolatedAsyncioTestCase):
         # The turn end is what releases the held response.
         assert len(stops) == 1
         assert context.messages == [{"role": "user", "content": "book a flight"}]
+        # The turn is broadcast as a speculation, then as written once it ends.
+        turns = [f for f in down if isinstance(f, LLMContextUserTurnFrame)]
+        assert [(t.text, t.speculation) for t in turns] == [
+            ("book a flight", True),
+            ("book a flight", False),
+        ]
 
     async def test_differing_transcript_withdraws_the_speculation(self):
         context = LLMContext()
@@ -329,6 +341,23 @@ class TestUnresolvedSpeculation(unittest.IsolatedAsyncioTestCase):
         await strategy.handle_user_turn_stopped()
         assert len(withdrawals) == 1
 
+    async def test_cleanup_stops_the_speculation_timer(self):
+        withdrawals = []
+        task_manager = TaskManager()
+
+        strategy = EagerUserTurnStopStrategy(speculation_timeout=0.1)
+        await strategy.setup(frame_processor_setup(task_manager))
+        strategy.add_event_handler(
+            "on_user_turn_speculation_cancelled", lambda s: withdrawals.append(s)
+        )
+
+        await strategy.process_frame(eager("book a flight"))
+        await strategy.cleanup()
+
+        assert task_manager.current_tasks() == []
+        await asyncio.sleep(0.2)
+        assert withdrawals == []
+
 
 class TestTurnCommittedWithoutATranscript(unittest.IsolatedAsyncioTestCase):
     async def test_speculation_is_withdrawn_when_there_is_nothing_to_compare(self):
@@ -391,6 +420,42 @@ class TestDeferredEagerStrategy(unittest.IsolatedAsyncioTestCase):
         await wrapper.process_frame(eager("book a flight"))
 
         assert [s.text for s in triggered] == ["book a flight"]
+
+
+class TestSpeculationAfterACommittedTranscript(unittest.IsolatedAsyncioTestCase):
+    async def test_an_unwritten_transcript_goes_ahead_of_the_prediction(self):
+        # A transcript committed earlier in the turn, while the user is still
+        # speaking, isn't in the context yet, so the speculated turn carries it.
+        context = LLMContext()
+
+        down, _ = await run_test(
+            aggregator(context),
+            frames_to_send=[
+                ProposedUserStartedSpeakingFrame(),
+                SleepFrame(),
+                final("I want to go to Paris"),
+                SleepFrame(),
+                eager("next Tuesday"),
+                SleepFrame(),
+                final("next Tuesday"),
+                SleepFrame(),
+                ProposedUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=1.0),
+            ],
+        )
+
+        contexts = [f for f in down if isinstance(f, LLMContextFrame)]
+        assert [c.speculation for c in contexts] == [True]
+        assert contexts[0].context.messages[-1] == {
+            "role": "user",
+            "content": "I want to go to Paris next Tuesday",
+        }
+        # The prediction is checked against what was committed after it, so the
+        # turn confirms it.
+        assert not any(isinstance(f, UserTurnResponseCancelFrame) for f in down)
+        assert context.messages == [
+            {"role": "user", "content": "I want to go to Paris next Tuesday"}
+        ]
 
 
 class TestExactMatchPolicy(unittest.IsolatedAsyncioTestCase):
@@ -582,6 +647,33 @@ class EchoLLM(LLMService):
         await self.push_frame(LLMFullResponseStartFrame())
         await self.push_frame(LLMTextFrame(f"ANSWER[{frame.context.messages[-1]['content']}]"))
         await self.push_frame(LLMFullResponseEndFrame())
+
+
+class TestTheSpeculatedTurnPassesTheLLM(unittest.IsolatedAsyncioTestCase):
+    async def test_the_turn_reaches_processors_after_the_llm_before_its_response(self):
+        down, _ = await run_test(
+            Pipeline([aggregator(LLMContext()), EchoLLM()]),
+            frames_to_send=[
+                ProposedUserStartedSpeakingFrame(),
+                SleepFrame(),
+                eager("book a flight"),
+                SleepFrame(),
+                final("book a flight"),
+                SleepFrame(),
+                ProposedUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=0.8),
+            ],
+        )
+
+        order = [
+            (type(f).__name__, getattr(f, "speculation", None))
+            for f in down
+            if isinstance(f, (LLMContextUserTurnFrame, LLMFullResponseStartFrame))
+        ]
+        assert order[:2] == [
+            ("LLMContextUserTurnFrame", True),
+            ("LLMFullResponseStartFrame", None),
+        ]
 
 
 class TestAWithdrawnResponseIsNeverSpoken(unittest.IsolatedAsyncioTestCase):
