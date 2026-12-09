@@ -1,0 +1,274 @@
+name: Pipecat 7124 exact-source sync validation
+'on':
+  push:
+    branches:
+    - codex/verify-pipecat-7124-2414e152
+permissions:
+  contents: read
+jobs:
+  paired-unit:
+    name: Paired adapter probe and unit tests (${{ matrix.lane }})
+    if: github.repository == 'GoldArowana/pipecat'
+    runs-on: ubuntu-latest
+    timeout-minutes: 28
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - lane: baseline
+          repository: pipecat-ai/pipecat
+          sha: 14bf35af57e65d30b990d516f32ec03fb299f012
+          tree: 9aeafb8ac79a1ed5e777a63665c87a55ddbb5d4e
+          expected_exit: 1
+          observation: 'Adapter encoding mismatch: stock model fields reached the registered decoder'
+        - lane: candidate
+          repository: GoldArowana/pipecat
+          sha: 73911da0daa67d49dc440fb42ca961feb62a091f
+          tree: fdd956f152e5ece18205b1d42ed902934c1e90fe
+          expected_exit: 0
+          observation: Registered BaseModel adapter round-trips through its dedicated wire representation
+    env:
+      SOURCE_REPOSITORY: ${{ matrix.repository }}
+      SOURCE_SHA: ${{ matrix.sha }}
+      SOURCE_TREE: ${{ matrix.tree }}
+    steps:
+    - name: Checkout the exact Pipecat source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: ${{ matrix.repository }}
+        ref: ${{ matrix.sha }}
+        persist-credentials: false
+    - name: Verify source identity
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff HEAD --exit-code
+        printf 'checked_source %s %s %s event=%s\n' "$SOURCE_REPOSITORY" "$SOURCE_SHA" "$SOURCE_TREE" "$GITHUB_SHA"
+    - name: Install uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      with:
+        version: latest
+        enable-cache: false
+    - name: Set up Python
+      run: |
+        uv python install 3.12
+    - name: Install the frozen upstream test dependencies
+      run: |
+        uv sync --frozen --group dev \
+          --extra aic \
+          --extra anthropic \
+          --extra aws \
+          --extra aws-nova-sonic \
+          --extra azure \
+          --extra cli \
+          --extra cloudflare \
+          --extra daily \
+          --extra deepgram \
+          --extra google \
+          --extra langchain \
+          --extra livekit \
+          --extra mcp \
+          --extra moq \
+          --extra openai \
+          --extra pgmq \
+          --extra piper \
+          --extra redis \
+          --extra resampy \
+          --extra rime \
+          --extra runner \
+          --extra sagemaker \
+          --extra sarvam \
+          --extra sip \
+          --extra soxr \
+          --extra speechmatics \
+          --extra tracing \
+          --extra typesafe \
+          --extra websocket
+
+        git diff HEAD --exit-code
+        uv --version
+        uv run --frozen --no-sync python --version
+        uv run --frozen --no-sync python -c 'import pydantic; print("pydantic", pydantic.__version__)'
+        sha256sum uv.lock
+    - name: Compare the same public adapter probe
+      env:
+        EXPECTED_EXIT: ${{ matrix.expected_exit }}
+        EXPECTED_OBSERVATION: ${{ matrix.observation }}
+      run: |
+        cat > "$RUNNER_TEMP/pipecat-7124-probe.py" <<'PY'
+        from dataclasses import dataclass
+        import json
+        from pydantic import BaseModel
+        from pipecat.bus.adapters.base import TypeAdapter
+        from pipecat.bus.messages import BusFrameMessage
+        from pipecat.bus.serializers.json import JSONMessageSerializer
+        from pipecat.frames.frames import TextFrame
+        from pipecat.processors.frame_processor import FrameDirection
+
+
+        class Setting(BaseModel):
+            label: str
+            hint: str | None = None
+
+
+        class StockShapeObserved(Exception):
+            pass
+
+
+        class SettingAdapter(TypeAdapter):
+            def serialize(self, obj, serialize_value):
+                return {"wire_label": serialize_value(obj.label)}
+
+            def deserialize(self, data, deserialize_value, target_type=None):
+                if data == {"label": "Ada"}:
+                    raise StockShapeObserved
+                return target_type(label=deserialize_value(data["wire_label"]))
+
+
+        @dataclass
+        class Region:
+            name: str
+
+
+        class RegionAdapter(TypeAdapter):
+            def serialize(self, obj, serialize_value):
+                return {"name": serialize_value(obj.name)}
+
+            def deserialize(self, data, deserialize_value, target_type=None):
+                return target_type(name=deserialize_value(data["name"]))
+
+
+        def endpoints(model_type=None, adapter_type=None):
+            sender, receiver = JSONMessageSerializer(), JSONMessageSerializer()
+            if model_type is not None:
+                for endpoint in (sender, receiver):
+                    endpoint.register_adapter(model_type, adapter_type())
+            return sender, receiver
+
+
+        def roundtrip(sender, receiver, value):
+            frame = TextFrame(text="ordinary bus metadata")
+            frame.metadata["item"] = value
+            message = BusFrameMessage(
+                source="sender", target="receiver", frame=frame, direction=FrameDirection.DOWNSTREAM
+            )
+            wire = sender.serialize(message)
+            payload = json.loads(wire)["__data__"]["frame"]["__data__"]["metadata"]["item"]["__data__"]
+            recovered = receiver.deserialize(wire)
+            assert (recovered.source, recovered.target, recovered.id) == ("sender", "receiver", message.id)
+            assert recovered.direction is FrameDirection.DOWNSTREAM
+            assert recovered.frame.id == frame.id
+            return payload, recovered.frame.metadata["item"]
+
+
+        sender, receiver = endpoints()
+        for setting, expected in (
+            (Setting(label="Ada"), {"label": "Ada"}),
+            (Setting(label="Ada", hint=None), {"label": "Ada", "hint": None}),
+        ):
+            payload, recovered = roundtrip(sender, receiver, setting)
+            assert payload == expected
+            assert type(recovered) is Setting and recovered.model_fields_set == setting.model_fields_set
+        print("Control: unregistered models preserve omitted and explicitly null fields", flush=True)
+
+        sender, receiver = endpoints(Region, RegionAdapter)
+        payload, recovered = roundtrip(sender, receiver, Region("north"))
+        assert payload == {"name": "north"} and recovered == Region("north")
+        print("Control: an ordinary dataclass adapter still round-trips", flush=True)
+
+        sender, receiver = endpoints(Setting, SettingAdapter)
+        try:
+            payload, recovered = roundtrip(sender, receiver, Setting(label="Ada"))
+        except StockShapeObserved:
+            print("Adapter encoding mismatch: stock model fields reached the registered decoder", flush=True)
+            raise SystemExit(1)
+        assert payload == {"wire_label": "Ada"}
+        assert type(recovered) is Setting and recovered.label == "Ada"
+        print("Registered BaseModel adapter round-trips through its dedicated wire representation", flush=True)
+        PY
+
+        printf 'quality_source pipecat-ai/pipecat %s %s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+        mark="$RUNNER_TEMP/pipecat-7124-observation.log"
+        status=0
+        uv run --frozen --no-sync python "$RUNNER_TEMP/pipecat-7124-probe.py" > "$mark" 2>&1 || status=$?
+        cat "$mark"
+        printf 'quality_exit %s\n' "$status"
+        test "$status" -eq "$EXPECTED_EXIT"
+        grep -Fx "$EXPECTED_OBSERVATION" "$mark"
+        grep -Fx 'Control: unregistered models preserve omitted and explicitly null fields' "$mark"
+        grep -Fx 'Control: an ordinary dataclass adapter still round-trips' "$mark"
+    - name: Run the current primary unit suite
+      if: matrix.lane == 'candidate'
+      run: |
+        uv run --frozen --no-sync pytest -n 8
+    - name: Verify tracked source stayed clean
+      if: always()
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff HEAD --exit-code
+  quality:
+    name: Code quality and numbered changelog
+    if: github.repository == 'GoldArowana/pipecat'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SOURCE_REPOSITORY: GoldArowana/pipecat
+      SOURCE_SHA: 73911da0daa67d49dc440fb42ca961feb62a091f
+      SOURCE_TREE: fdd956f152e5ece18205b1d42ed902934c1e90fe
+    steps:
+    - name: Checkout the exact Pipecat source
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: GoldArowana/pipecat
+        ref: 73911da0daa67d49dc440fb42ca961feb62a091f
+        persist-credentials: false
+    - name: Verify source identity
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff HEAD --exit-code
+        printf 'checked_source %s %s %s event=%s\n' "$SOURCE_REPOSITORY" "$SOURCE_SHA" "$SOURCE_TREE" "$GITHUB_SHA"
+    - name: Install uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+      with:
+        version: latest
+        enable-cache: false
+    - name: Set up Python
+      run: |
+        uv python install 3.12
+    - name: Install the frozen upstream quality dependencies
+      run: |
+        uv sync --frozen --group dev --all-extras --no-extra gstreamer --no-extra local
+
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff HEAD --exit-code
+    - name: Ruff formatter
+      run: |
+        uv run --frozen --no-sync ruff format --diff
+    - name: Ruff linter (all rules)
+      run: |
+        uv run --frozen --no-sync ruff check
+    - name: Ruff linter (explicit text encoding)
+      run: |
+        uv run --frozen --no-sync ruff check --preview --select PLW1514 src/pipecat
+    - name: Type check (pyright)
+      run: |
+        uv run --frozen --no-sync pyright
+    - name: CLI registry drift check
+      run: |
+        uv run --frozen --no-sync scripts/cli/update_registry.py
+        git diff --exit-code src/pipecat/cli/registry/_imports.py src/pipecat/cli/registry/_configs.py
+    - name: CLI service coverage check
+      run: |
+        uv run --frozen --no-sync scripts/cli/check_service_coverage.py
+    - name: Changelog fragment names
+      run: |
+        uv run --frozen --no-sync python scripts/check-changelog-fragments.py
+    - name: Verify tracked source stayed clean
+      if: always()
+      run: |
+        test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+        test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+        git diff HEAD --exit-code
