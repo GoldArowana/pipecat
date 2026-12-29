@@ -21,8 +21,10 @@ from pipecat.frames.frames import (
     ServiceSwitcherRequestMetadataFrame,
     ServiceUpdateSettingsFrame,
     StartFrame,
+    STTUpdateSettingsFrame,
     SystemFrame,
     TextFrame,
+    TTSUpdateSettingsFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.service_switcher import (
@@ -32,8 +34,11 @@ from pipecat.pipeline.service_switcher import (
     ServiceSwitcherStrategyManual,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.settings import LLMSettings
+from pipecat.services.settings import LLMSettings, STTSettings, TTSSettings
+from pipecat.services.stt_service import STTService
+from pipecat.services.tts_service import TTSService
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.transcriptions.language import Language
 from pipecat.utils.errors import ErrorCategory
 
 
@@ -728,6 +733,48 @@ class TestServiceSwitcherSettingsUpdates(unittest.IsolatedAsyncioTestCase):
             # An untargeted update stays untargeted for every service it reaches:
             # the inactive ones aren't handed an update addressed to them.
             self.assertEqual([f.service for f in service.received_settings], [None])
+
+    async def test_each_stt_service_converts_the_original_language(self):
+        class RegionalSTT(STTService):
+            async def run_stt(self, audio: bytes):
+                yield None
+
+        class BaseCodeSTT(RegionalSTT):
+            def language_to_service_language(self, language: Language) -> str:
+                return language.value.split("-")[0]
+
+        active = BaseCodeSTT(settings=STTSettings(model=None, language=None))
+        standby = RegionalSTT(settings=STTSettings(model=None, language=None))
+        delta = STTSettings(language=Language.PT_BR)
+        await run_test(
+            ServiceSwitcher([active, standby]),
+            frames_to_send=[STTUpdateSettingsFrame(delta=delta, reach_inactive_services=True)],
+        )
+
+        self.assertEqual(active.settings.given_fields()["language"], "pt")
+        self.assertEqual(standby.settings.given_fields()["language"], "pt-BR")
+        self.assertEqual(delta.language, Language.PT_BR)
+
+    async def test_each_tts_service_converts_the_original_language(self):
+        class RegionalTTS(TTSService):
+            async def run_tts(self, text: str, context_id: str):
+                yield None
+
+        class BaseCodeTTS(RegionalTTS):
+            def language_to_service_language(self, language: Language) -> str:
+                return language.value.split("-")[0]
+
+        active = BaseCodeTTS(settings=TTSSettings(model=None, voice=None, language=None))
+        standby = RegionalTTS(settings=TTSSettings(model=None, voice=None, language=None))
+        delta = TTSSettings(language="en-GB")
+        await run_test(
+            ServiceSwitcher([active, standby]),
+            frames_to_send=[TTSUpdateSettingsFrame(delta=delta, reach_inactive_services=True)],
+        )
+
+        self.assertEqual(active.settings.given_fields()["language"], "en")
+        self.assertEqual(standby.settings.given_fields()["language"], "en-GB")
+        self.assertEqual(delta.language, "en-GB")
 
     async def test_settings_update_travelling_upstream_reaches_every_service(self):
         """An untargeted settings update pushed upstream is applied by inactive services too."""

@@ -10,6 +10,7 @@ import asyncio
 import time
 from abc import abstractmethod
 from collections.abc import AsyncGenerator
+from copy import copy
 from enum import StrEnum
 from typing import Any, TypeVar
 
@@ -793,7 +794,8 @@ class STTService(AIService):
             if frame.service is not None and frame.service is not self:
                 await self.push_frame(frame, direction)
             elif frame.delta is not None:
-                await self._update_settings(frame.delta)
+                # Services sharing this delta can use different language codes.
+                await self._update_settings(copy(frame.delta))
             elif frame.settings:
                 # Backward-compatible path: convert legacy dict to settings object.
                 warn_deprecated(
